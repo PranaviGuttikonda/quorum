@@ -131,6 +131,12 @@ Described describe(const raft::RaftCluster& c, const sim::Message& m) {
                                   (last > first ? ".." + std::to_string(last) : std::string()) + ", term " +
                                   std::to_string(ae->term) + ", commit " + std::to_string(ae->leader_commit)};
         }
+        if (const auto* is = std::get_if<raft::InstallSnapshot>(&*msg))
+            return {"append", "InstallSnapshot through " + std::to_string(is->last_included_index) + "/t" +
+                                  std::to_string(is->last_included_term) + ", term " + std::to_string(is->term)};
+        if (const auto* ir = std::get_if<raft::InstallSnapshotReply>(&*msg))
+            return {"append", "Snapshot ack, match " + std::to_string(ir->match_index) + ", term " +
+                                  std::to_string(ir->term)};
         const auto& ar = std::get<raft::AppendEntriesReply>(*msg);
         bool advances = !ar.success;  // a rejection drives the backtracking
         if (const raft::RaftNode* leader = c.node(m.to);
@@ -169,12 +175,13 @@ bool parse_id(std::string_view s, NodeId& out) {
 }
 
 // The last kLogTail entries. Entries up to `commit` are marked committed.
-void write_log(Json& j, const std::vector<raft::LogEntry>& log, raft::LogIndex commit) {
+// `log` starts after a snapshot at `base` (0 without one).
+void write_log(Json& j, raft::LogIndex base, const std::vector<raft::LogEntry>& log, raft::LogIndex commit) {
     j.key("log").raw("[");
     const std::size_t from = log.size() > Simulation::kLogTail ? log.size() - Simulation::kLogTail : 0;
     for (std::size_t i = from; i < log.size(); ++i) {
         const raft::LogEntry& e = log[i];
-        const raft::LogIndex index = i + 1;
+        const raft::LogIndex index = base + i + 1;
         j.item().raw("{");
         j.key("i").num(index);
         j.key("t").num(e.term);
@@ -569,15 +576,15 @@ std::string Simulation::snapshot() const {
             j.key("lastIndex").num(n->last_log_index());
             j.key("timer").num(n->role() == raft::Role::Leader ? 0 : n->election_elapsed());
             j.key("timeout").num(n->election_timeout());
-            write_log(j, n->log(), n->commit_index());
+            write_log(j, n->snapshot_index(), n->log(), n->commit_index());
         } else if (const auto* mem = dynamic_cast<const raft::MemoryStorageProvider*>(&c.storage())) {
             // Down: what survives is the persistent state (Figure 2). Commit
             // index is volatile, so nothing is marked committed.
             const raft::PersistentState p = mem->storage(id).load();
             j.key("term").num(p.current_term);
             j.key("votedFor").opt(p.voted_for);
-            j.key("lastIndex").num(p.log.size());
-            write_log(j, p.log, 0);
+            j.key("lastIndex").num(p.last_index());
+            write_log(j, p.snapshot.index, p.log, 0);
         }
         j.raw("}");
     }

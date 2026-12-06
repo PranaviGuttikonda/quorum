@@ -27,4 +27,15 @@ struct LogEntry {
     bool operator==(const LogEntry&) const = default;
 };
 
+// Given: §7: a snapshot replaces every log entry up to some index.
+// Approach: the index and term of the last entry it replaces, plus the state
+//           machine's own encoding of its state after applying that entry.
+//           Index 0 is the empty snapshot.
+struct Snapshot {
+    LogIndex index = 0;
+    Term term = 0;
+    std::string data;
+    bool operator==(const Snapshot&) const = default;
+};
+
 }  // namespace quorum::raft

@@ -48,8 +48,10 @@ std::vector<NodeView> views(const RaftCluster& cluster) {
     for (NodeId id : cluster.ids()) {
         const RaftNode* n = cluster.node(id);
         if (!n) continue;
-        out.push_back(NodeView{id, cluster.boot_count(id), n->role(), n->current_term(), &n->log(),
-                               n->commit_index(), n->truncations(), &cluster.applied(id)});
+        out.push_back(NodeView{id, cluster.boot_count(id), n->role(), n->current_term(),
+                               n->snapshot_index(), n->snapshot().term, &n->log(), n->commit_index(),
+                               n->truncations(), n->snapshots_installed(), cluster.applied_base(id),
+                               &cluster.applied(id)});
     }
     return out;
 }
@@ -73,22 +75,46 @@ void LogSafetyChecker::fail(Tick now, const std::string& what) {
     violation_ = what + " (t=" + std::to_string(now) + ")";
 }
 
+// Approach: all indices are absolute. Entries up to the snapshot are no
+//           longer in the log; the cached chain may still cover them, and
+//           otherwise it is seeded from the committed prefix.
 void LogSafetyChecker::update_hashes(Tick now, const NodeView& v, NodeCache& c) {
     const auto& log = *v.log;
-    if (c.boot != v.boot) c = NodeCache{v.boot, v.truncations, {}, 0};
-    if (c.truncations != v.truncations || log.size() < c.prefix.size()) {
+    const LogIndex base = v.snapshot_index;
+    const LogIndex last = base + log.size();
+    if (c.boot != v.boot) c = NodeCache{v.boot, v.truncations, v.installs, {}, 0};
+    if (c.truncations != v.truncations || c.installs != v.installs || last < c.prefix.size()) {
         c.truncations = v.truncations;
+        c.installs = v.installs;
         c.prefix.clear();
     }
-    for (std::size_t i = c.prefix.size(); i < log.size(); ++i) {
-        const std::uint64_t h = chain(i == 0 ? kEmptyPrefix : c.prefix[i - 1], log[i]);
+    if (c.prefix.size() < base) {
+        if (committed_.size() < base) {
+            fail(now, "snapshot: node " + std::to_string(v.id) + " has a snapshot through index " +
+                          std::to_string(base) + " but only " + std::to_string(committed_.size()) +
+                          " entries were ever seen committed");
+            return;
+        }
+        c.prefix.clear();
+        for (LogIndex i = 0; i < base; ++i) c.prefix.push_back(committed_[i].prefix);
+        const auto it = seen_.find(std::make_pair(base, v.snapshot_term));
+        if (it != seen_.end() && it->second.first != c.prefix.back()) {
+            std::ostringstream os;
+            os << "snapshot: node " << v.id << "'s snapshot through index " << base << " term "
+               << v.snapshot_term << " differs from node " << it->second.second << "'s log there";
+            fail(now, os.str());
+        }
+    }
+    for (std::size_t i = c.prefix.size(); i < last; ++i) {
+        const LogEntry& e = log[i - base];
+        const std::uint64_t h = chain(i == 0 ? kEmptyPrefix : c.prefix[i - 1], e);
         c.prefix.push_back(h);
-        const auto key = std::make_pair(LogIndex{i + 1}, log[i].term);
+        const auto key = std::make_pair(LogIndex{i + 1}, e.term);
         const auto [it, inserted] = seen_.emplace(key, std::make_pair(h, v.id));
         if (!inserted && it->second.first != h) {
             std::ostringstream os;
             os << "log matching: nodes " << it->second.second << " and " << v.id
-               << " both hold index " << i + 1 << " term " << log[i].term
+               << " both hold index " << i + 1 << " term " << e.term
                << " but their logs differ before it";
             fail(now, os.str());
         }
@@ -116,26 +142,30 @@ void LogSafetyChecker::update_commits(Tick now, const NodeView& v, const NodeCac
         committed_.push_back(Committed{c.prefix[i], v.term});
 }
 
+// Approach: entries restored from a snapshot weren't applied one by one, so
+//           only the record after applied_base is compared.
 void LogSafetyChecker::update_applied(Tick now, const NodeView& v, NodeCache& c) {
     const auto& ap = *v.applied;
-    if (ap.size() > v.commit_index) {
+    const LogIndex top = v.applied_base + ap.size();
+    if (top > v.commit_index) {
         fail(now, "state machine safety: node " + std::to_string(v.id) + " applied index " +
-                      std::to_string(ap.size()) + " beyond its commit index");
+                      std::to_string(top) + " beyond its commit index");
         return;
     }
-    for (std::size_t j = c.applied_seen; j < ap.size(); ++j) {
+    for (LogIndex j = std::max(c.applied_seen, v.applied_base); j < top; ++j) {
+        const LogEntry& e = ap[j - v.applied_base];
         if (j == applied_.size()) {
-            applied_.emplace_back(ap[j], v.id);
-        } else if (!(applied_[j].first == ap[j])) {
+            applied_.emplace_back(e, v.id);
+        } else if (j < applied_.size() && !(applied_[j].first == e)) {
             std::ostringstream os;
             os << "state machine safety: index " << j + 1 << " applied as \""
                << applied_[j].first.command << "\" (term " << applied_[j].first.term
-               << ") by node " << applied_[j].second << " but as \"" << ap[j].command
-               << "\" (term " << ap[j].term << ") by node " << v.id;
+               << ") by node " << applied_[j].second << " but as \"" << e.command
+               << "\" (term " << e.term << ") by node " << v.id;
             fail(now, os.str());
         }
     }
-    c.applied_seen = ap.size();
+    c.applied_seen = top;
 }
 
 // Approach: find the highest committed index whose commit term is <= this

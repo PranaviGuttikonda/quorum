@@ -11,7 +11,8 @@
 //           order, then run the observers. Each node's applied entries are
 //           recorded and asserted to arrive in index order. The record
 //           restarts with the node, because the state machine is volatile
-//           and is rebuilt from the log.
+//           and is rebuilt from the snapshot and the log. A snapshot moves
+//           the record's start (applied_base) to the snapshot's index.
 //
 //           Servers are nodes 1..size. With a ServiceFactory, each boot also
 //           creates a Service beside the node. Messages from servers go to
@@ -121,8 +122,10 @@ public:
     std::uint64_t truncated_entries(NodeId id) const;
     // Crashes caused by a disk losing power in the middle of a call.
     std::uint64_t disk_crashes() const { return disk_crashes_; }
-    // Entries applied by the current incarnation of `id`; [i] has index i + 1.
+    // Entries applied by the current incarnation of `id` since its last
+    // snapshot restore; [i] has index applied_base(id) + i + 1.
     const std::vector<LogEntry>& applied(NodeId id) const { return applied_.at(id); }
+    LogIndex applied_base(NodeId id) const { return applied_base_.at(id); }
     // How many times `id` has been booted (1 after construction).
     std::uint64_t boot_count(NodeId id) const { return boots_.at(id); }
 
@@ -147,6 +150,7 @@ private:
     std::map<NodeId, std::unique_ptr<Service>> services_;  // destroyed before nodes_
     std::set<NodeId> clients_;
     std::map<NodeId, std::vector<LogEntry>> applied_;
+    std::map<NodeId, LogIndex> applied_base_;
     std::map<NodeId, std::uint64_t> boots_;
     std::map<NodeId, std::uint64_t> truncated_;  // from earlier incarnations
     std::set<NodeId> doomed_;                    // lost power mid-call this tick

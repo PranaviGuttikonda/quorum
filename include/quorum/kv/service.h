@@ -39,6 +39,10 @@ public:
 
     void on_apply(LogIndex index, const raft::LogEntry& entry) override;
     void on_client_message(NodeId from, std::string_view payload) override;
+    std::string snapshot() const override { return sm_.encode_snapshot(); }
+    // Requests waiting on an index the snapshot covers are forgotten: their
+    // clients time out, retry, and get the cached result.
+    void restore(const raft::Snapshot& s) override;
 
     NodeId id() const { return self_; }
     const KvStateMachine& state() const { return sm_; }

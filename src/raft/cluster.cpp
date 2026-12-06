@@ -64,16 +64,31 @@ void RaftCluster::boot(NodeId id) {
     };
     auto apply = [this, id](LogIndex index, const LogEntry& entry) {
         auto& applied = applied_.at(id);
-        if (index != applied.size() + 1)
+        if (index != applied_base_.at(id) + applied.size() + 1)
             throw std::logic_error("RaftCluster: node applied out of order");
         applied.push_back(entry);
         if (const auto& svc = services_.at(id)) svc->on_apply(index, entry);
     };
+    SnapshotHooks hooks;
+    hooks.take = [this, id] {
+        const auto& svc = services_.at(id);
+        return svc ? svc->snapshot() : std::string();
+    };
+    hooks.restore = [this, id](const Snapshot& s) {
+        applied_.at(id).clear();
+        applied_base_[id] = s.index;
+        if (const auto& svc = services_.at(id)) svc->restore(s);
+    };
     applied_[id].clear();
     ++boots_[id];
-    nodes_[id] = std::make_unique<RaftNode>(id, std::move(peers), raft_config_, storage,
-                                            send, node_rngs_.at(id).fork(), std::move(apply));
-    if (service_factory_) services_[id] = service_factory_(id, *nodes_[id], send);
+    nodes_[id] = std::make_unique<RaftNode>(id, std::move(peers), raft_config_, storage, send,
+                                            node_rngs_.at(id).fork(), std::move(apply), std::move(hooks));
+    const RaftNode& node = *nodes_[id];
+    applied_base_[id] = node.snapshot_index();
+    if (service_factory_) {
+        services_[id] = service_factory_(id, *nodes_[id], send);
+        if (node.snapshot_index() > 0) services_[id]->restore(node.snapshot());
+    }
 }
 
 void RaftCluster::add_client(NodeId id, std::function<void(const sim::Message&)> handler) {

@@ -78,6 +78,18 @@ std::string encode(const RaftMessage& msg) {
                     .u64(m.last_log_index)
                     .str();
             },
+            [](const InstallSnapshot& m) {
+                return codec::Writer("IS")
+                    .u64(m.term)
+                    .u64(m.leader_id)
+                    .u64(m.last_included_index)
+                    .u64(m.last_included_term)
+                    .bytes(m.data)
+                    .str();
+            },
+            [](const InstallSnapshotReply& m) {
+                return codec::Writer("ISR").u64(m.term).u64(m.match_index).str();
+            },
         },
         msg);
 }
@@ -106,6 +118,18 @@ std::optional<RaftMessage> decode(std::string_view payload) {
         const auto match = r.u64();
         const auto last = r.u64();
         if (term && ok && match && last) out = AppendEntriesReply{*term, *ok, *match, *last};
+    } else if (*tag == "IS") {
+        const auto term = r.u64();
+        const auto leader = r.u32();
+        const auto idx = r.u64();
+        const auto lterm = r.u64();
+        const auto data = r.bytes();
+        if (term && leader && idx && lterm && data)
+            out = InstallSnapshot{*term, *leader, *idx, *lterm, std::string(*data)};
+    } else if (*tag == "ISR") {
+        const auto term = r.u64();
+        const auto match = r.u64();
+        if (term && match) out = InstallSnapshotReply{*term, *match};
     }
     if (!out || !r.done()) return std::nullopt;
     return out;

@@ -13,6 +13,7 @@ add_executable(quorum_tests
   raft/service_test.cpp
   raft/file_storage_test.cpp
   raft/durability_test.cpp
+  raft/snapshot_test.cpp
   raft/replication_test.cpp
   raft/replication_fuzz_test.cpp
   raft/election_test.cpp

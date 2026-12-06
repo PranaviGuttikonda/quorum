@@ -13,6 +13,8 @@
 //   AE  <term> <leader> <prevLogIndex> <prevLogTerm> <leaderCommit> <n>
 //       followed by n times: " <term> <kind:0|1> <len> <bytes>"
 //   AER <term> <success:0|1> <matchIndex> <lastLogIndex>
+//   IS  <term> <leader> <lastIncludedIndex> <lastIncludedTerm> <len> <data>
+//   ISR <term> <matchIndex>
 
 #include <optional>
 #include <string>
@@ -65,7 +67,29 @@ struct AppendEntriesReply {
     bool operator==(const AppendEntriesReply&) const = default;
 };
 
-using RaftMessage = std::variant<RequestVote, RequestVoteReply, AppendEntries, AppendEntriesReply>;
+// Given: Figure 13 sends a snapshot in chunks with an offset and a done flag.
+// Approach: the simulated network carries whole payloads, so the snapshot
+//           travels in one message.
+struct InstallSnapshot {
+    Term term = 0;
+    NodeId leader_id = 0;
+    LogIndex last_included_index = 0;
+    Term last_included_term = 0;
+    std::string data;
+    bool operator==(const InstallSnapshot&) const = default;
+};
+
+// Given: like AppendEntriesReply, a reply can be duplicated or stale.
+// Approach: match_index is the snapshot's last index once the follower holds
+//           it (or anything newer), and 0 when it rejected a stale term.
+struct InstallSnapshotReply {
+    Term term = 0;
+    LogIndex match_index = 0;
+    bool operator==(const InstallSnapshotReply&) const = default;
+};
+
+using RaftMessage = std::variant<RequestVote, RequestVoteReply, AppendEntries, AppendEntriesReply,
+                                 InstallSnapshot, InstallSnapshotReply>;
 
 Term term_of(const RaftMessage& msg);
 

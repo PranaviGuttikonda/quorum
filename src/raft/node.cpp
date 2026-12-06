@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <span>
+#include <string>
 #include <stdexcept>
 #include <utility>
 
@@ -32,26 +33,41 @@ std::vector<NodeId> sorted_peers(NodeId self, std::vector<NodeId> peers) {
 }  // namespace
 
 RaftNode::RaftNode(NodeId id, std::vector<NodeId> peers, RaftConfig config, Storage& storage,
-                   SendFn send, sim::Rng rng, ApplyFn apply)
+                   SendFn send, sim::Rng rng, ApplyFn apply, SnapshotHooks hooks)
     : id_(id),
       peers_(sorted_peers(id, std::move(peers))),
       config_(config),
       storage_(storage),
       send_(std::move(send)),
       apply_(std::move(apply)),
+      hooks_(std::move(hooks)),
       rng_(rng) {
     validate(config_);
     PersistentState s = storage_.load();
     current_term_ = s.current_term;
     voted_for_ = s.voted_for;
+    snapshot_ = std::move(s.snapshot);
     log_ = std::move(s.log);
+    commit_index_ = last_applied_ = snapshot_.index;  // a snapshot holds only committed entries
     reset_election_timer();
+}
+
+Term RaftNode::term_at(LogIndex index) const {
+    if (index == snapshot_.index) return snapshot_.term;
+    return entry(index).term;
+}
+
+const LogEntry& RaftNode::entry(LogIndex index) const {
+    if (index <= snapshot_.index || index > last_log_index())
+        throw std::out_of_range("RaftNode: index " + std::to_string(index) + " is not in the log");
+    return log_[index - snapshot_.index - 1];
 }
 
 // Given: Figure 2: a follower or candidate starts an election when its
 //        timeout elapses, and a leader sends heartbeats during idle periods.
 // Approach: one counter per timer, incremented once per tick.
 void RaftNode::tick() {
+    snapshot_tick();
     if (role_ == Role::Leader) {
         if (++heartbeat_elapsed_ >= config_.heartbeat_interval) broadcast_append();
         return;
@@ -71,11 +87,38 @@ void RaftNode::receive(NodeId from, std::string_view payload) {
     std::visit([&](const auto& m) { handle(from, m); }, *msg);
 }
 
+// Given: §7: each server snapshots independently, covering only applied (so
+//        committed) entries.
+// Approach: install the snapshot taken at the previous tick, if it is still
+//           ahead of the current one (a leader's snapshot may have overtaken
+//           it). Then, once threshold entries have been applied past the
+//           snapshot, take a new one at lastApplied.
+void RaftNode::snapshot_tick() {
+    if (config_.snapshot_threshold == 0) return;
+    if (pending_snapshot_ && pending_snapshot_->index > snapshot_.index) {
+        Snapshot s = std::move(*pending_snapshot_);
+        pending_snapshot_.reset();
+        compact_to(std::move(s));
+        ++snapshots_taken_;
+    }
+    pending_snapshot_.reset();
+    if (last_applied_ - snapshot_.index >= config_.snapshot_threshold)
+        pending_snapshot_ = Snapshot{last_applied_, term_at(last_applied_), hooks_.take ? hooks_.take() : ""};
+}
+
+// Approach: persist first, then drop the same entries from memory, using the
+//           storage's rule for what survives.
+void RaftNode::compact_to(Snapshot s) {
+    storage_.save_snapshot(s);
+    log_ = entries_after_snapshot(snapshot_.index, log_, s);
+    snapshot_ = std::move(s);
+}
+
 ProposeResult RaftNode::propose(std::string command) {
     if (role_ != Role::Leader) return NotLeader{leader_id_};
-    LogEntry entry{current_term_, std::move(command)};
-    storage_.write_log(last_log_index(), std::span<const LogEntry>(&entry, 1));
-    log_.push_back(std::move(entry));
+    LogEntry fresh{current_term_, std::move(command)};
+    storage_.write_log(last_log_index(), std::span<const LogEntry>(&fresh, 1));
+    log_.push_back(std::move(fresh));
     const Proposed result{last_log_index(), current_term_};
     advance_leader_commit();  // a single-node cluster commits at once
     broadcast_append();
@@ -137,22 +180,34 @@ void RaftNode::handle(NodeId from, const AppendEntries& m) {
         send(from, AppendEntriesReply{current_term_, false, 0, last_log_index()});
         return;
     }
-    role_ = Role::Follower;
-    leader_id_ = m.leader_id;
-    reset_election_timer();
+    follow(m.leader_id);
 
-    if (m.prev_log_index > last_log_index() || term_at(m.prev_log_index) != m.prev_log_term) {
+    // Entries up to our snapshot are committed, so a current leader holds the
+    // same ones (Leader Completeness). Skip the part of the request they cover.
+    LogIndex prev = m.prev_log_index;
+    std::span<const LogEntry> entries(m.entries);
+    if (prev < snapshot_.index) {
+        const LogIndex skip = snapshot_.index - prev;
+        if (skip > entries.size()) {
+            send(from, AppendEntriesReply{current_term_, true, snapshot_.index, last_log_index()});
+            return;
+        }
+        if (entries[skip - 1].term != snapshot_.term)
+            throw std::logic_error("RaftNode: leader's entry at the snapshot index has another term");
+        prev = snapshot_.index;
+        entries = entries.subspan(skip);
+    } else if (prev > last_log_index() || term_at(prev) != m.prev_log_term) {
         send(from, AppendEntriesReply{current_term_, false, 0, last_log_index()});
         return;
     }
 
     std::size_t k = 0;
-    for (; k < m.entries.size(); ++k) {
-        const LogIndex index = m.prev_log_index + 1 + k;
-        if (index > last_log_index() || term_at(index) != m.entries[k].term) break;
+    for (; k < entries.size(); ++k) {
+        const LogIndex index = prev + 1 + k;
+        if (index > last_log_index() || term_at(index) != entries[k].term) break;
     }
-    if (k < m.entries.size()) {
-        const LogIndex keep = m.prev_log_index + k;
+    if (k < entries.size()) {
+        const LogIndex keep = prev + k;
         if (keep < last_log_index()) {
             // Committed entries are never in conflict with a current leader
             // (Leader Completeness). Hitting this is a safety bug.
@@ -161,13 +216,13 @@ void RaftNode::handle(NodeId from, const AppendEntries& m) {
             ++truncations_;
             truncated_entries_ += last_log_index() - keep;
         }
-        const std::span<const LogEntry> fresh(m.entries.data() + k, m.entries.size() - k);
+        const auto fresh = entries.subspan(k);
         storage_.write_log(keep, fresh);
-        log_.resize(keep);
+        log_.resize(keep - snapshot_.index);
         log_.insert(log_.end(), fresh.begin(), fresh.end());
     }
 
-    const LogIndex proven = m.prev_log_index + m.entries.size();
+    const LogIndex proven = prev + entries.size();
     if (m.leader_commit > commit_index_)
         commit_index_ = std::max(commit_index_, std::min(m.leader_commit, proven));
     apply_committed();
@@ -195,6 +250,58 @@ void RaftNode::handle(NodeId from, const AppendEntriesReply& m) {
         next = std::max(match + 1, std::min(decremented, m.last_log_index + 1));
         send_append(from);
     }
+}
+
+// Given: Figure 13, InstallSnapshot receiver, with duplicated and reordered
+//        messages.
+// Approach:
+//   1. Reject a stale term, like AppendEntries.
+//   2. A snapshot at or below commitIndex adds nothing: those entries are
+//      already here and committed. Acknowledge it unchanged.
+//   3. Otherwise persist it, keeping the log after it only if the log holds
+//      its last entry with the same term, then hand it to the state machine.
+//      commitIndex and lastApplied move up to it.
+void RaftNode::handle(NodeId from, const InstallSnapshot& m) {
+    if (m.term < current_term_ || role_ == Role::Leader) {
+        send(from, InstallSnapshotReply{current_term_, 0});
+        return;
+    }
+    follow(m.leader_id);
+    if (m.last_included_index <= commit_index_) {
+        send(from, InstallSnapshotReply{current_term_, m.last_included_index});
+        return;
+    }
+    Snapshot s{m.last_included_index, m.last_included_term, m.data};
+    const LogIndex dropped = last_log_index() - std::min(last_log_index(), s.index);
+    compact_to(std::move(s));
+    if (log_.empty() && dropped > 0) {
+        ++truncations_;  // uncommitted entries after the snapshot conflicted
+        truncated_entries_ += dropped;
+    }
+    pending_snapshot_.reset();
+    commit_index_ = last_applied_ = snapshot_.index;
+    ++snapshots_installed_;
+    if (hooks_.restore) hooks_.restore(snapshot_);
+    send(from, InstallSnapshotReply{current_term_, snapshot_.index});
+}
+
+// Approach: the same forward-only bookkeeping as an AppendEntries success.
+void RaftNode::handle(NodeId from, const InstallSnapshotReply& m) {
+    if (role_ != Role::Leader || m.term != current_term_ || m.match_index == 0) return;
+    LogIndex& match = match_index_.at(from);
+    LogIndex& next = next_index_.at(from);
+    match = std::max(match, std::min(m.match_index, last_log_index()));
+    next = std::max(next, match + 1);
+    advance_leader_commit();
+    if (next <= last_log_index()) send_append(from);
+}
+
+// Approach: a valid AppendEntries or InstallSnapshot from the leader of our
+//           term: a candidate yields, and the election timer restarts.
+void RaftNode::follow(NodeId leader) {
+    role_ = Role::Follower;
+    leader_id_ = leader;
+    reset_election_timer();
 }
 
 // Given: Figure 2, candidates: increment currentTerm, vote for self, reset the
@@ -259,14 +366,20 @@ void RaftNode::broadcast_append() {
 
 // Approach: send everything from nextIndex up to max_entries_per_append
 //           entries. With nothing to send it is a heartbeat that still
-//           carries prevLogIndex/prevLogTerm and leaderCommit.
+//           carries prevLogIndex/prevLogTerm and leaderCommit. If nextIndex
+//           is inside the snapshot, send the snapshot instead.
 void RaftNode::send_append(NodeId peer) {
     LogIndex& next = next_index_.at(peer);
     next = std::min(next, last_log_index() + 1);
+    if (next <= snapshot_.index) {
+        // The entries this follower needs are gone: send the snapshot (§7).
+        send(peer, InstallSnapshot{current_term_, id_, snapshot_.index, snapshot_.term, snapshot_.data});
+        return;
+    }
     const LogIndex prev = next - 1;
     AppendEntries ae{current_term_, id_, prev, term_at(prev), commit_index_, {}};
     const LogIndex last = std::min<LogIndex>(last_log_index(), prev + config_.max_entries_per_append);
-    for (LogIndex i = next; i <= last; ++i) ae.entries.push_back(log_[i - 1]);
+    for (LogIndex i = next; i <= last; ++i) ae.entries.push_back(entry(i));
     send(peer, ae);
 }
 
@@ -293,7 +406,7 @@ void RaftNode::advance_leader_commit() {
 void RaftNode::apply_committed() {
     while (last_applied_ < commit_index_) {
         ++last_applied_;
-        if (apply_) apply_(last_applied_, log_[last_applied_ - 1]);
+        if (apply_) apply_(last_applied_, entry(last_applied_));
     }
 }
 

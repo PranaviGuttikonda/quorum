@@ -2,16 +2,26 @@
 
 // Given: Raft's persistent state (Figure 2) must survive power loss, and a
 //        crash may leave the last write torn.
-// Approach: two files in one directory.
+// Approach: three files in one directory.
 //   - "log": append-only records, one LogEntry each. A record is
 //         u32 length | u32 crc32(length) | u32 crc32(payload) | payload
 //     (little-endian). The length has its own checksum, so a flipped bit in a
 //     length reads as corruption instead of a record running past the end.
 //     Conflict truncation cuts the file at a record boundary. Appends are
-//     buffered until sync(), so one step's entries share one fsync.
+//     buffered until sync(), so one step's entries share one fsync. A log
+//     rewritten after a snapshot starts with a base record holding the
+//     snapshot's index; its first entry is the one after that. A log
+//     without one starts at index 1.
 //   - "meta": one record holding currentTerm and votedFor, replaced
 //     atomically: write "meta.tmp", fsync it, rename it over "meta", fsync
 //     the directory. A crash leaves either the old or the new file.
+//   - "snap": one record holding the snapshot (index, term, data), replaced
+//     the same way through "snap.tmp". After it is in place, the log is
+//     rewritten without the entries it covers: "log.tmp" gets the base
+//     record and the surviving entries, is fsynced, and is renamed over
+//     "log". A crash between the two steps leaves the new snapshot and the
+//     old log; recovery notices the log's base is behind the snapshot and
+//     finishes the rewrite.
 //   - Recovery (the constructor) reads records until the first bad one. A
 //     bad record is the torn tail of the last write if nothing follows it:
 //     its header or payload runs past the end of the file, or it is the
@@ -22,7 +32,6 @@
 //     Skipping it could silently drop committed entries.
 //   - After any exception from a write, the object must be discarded and
 //     the files recovered by a new FileStorage.
-//   - No compaction or snapshots (§7): the log grows without bound.
 
 #include <cstdint>
 #include <stdexcept>
@@ -49,6 +58,9 @@ public:
     static constexpr const char* kLog = "log";
     static constexpr const char* kMeta = "meta";
     static constexpr const char* kMetaTmp = "meta.tmp";
+    static constexpr const char* kSnap = "snap";
+    static constexpr const char* kSnapTmp = "snap.tmp";
+    static constexpr const char* kLogTmp = "log.tmp";
 
     // Recovers from `fs`, creating an empty log if there is none. Throws
     // StorageCorruption as described above.
@@ -57,15 +69,20 @@ public:
     PersistentState load() const override { return state_; }
     void save_term_and_vote(Term term, std::optional<NodeId> voted_for) override;
     void write_log(LogIndex keep, std::span<const LogEntry> entries) override;
+    void save_snapshot(const Snapshot& snapshot) override;
     void sync() override;
 
     const RecoveryReport& recovery() const { return recovery_; }
     bool has_unsynced_writes() const { return dirty_; }
 
 private:
+    void replace(const char* tmp, const char* name, std::string_view contents);
+    void rewrite_log();
+
     storage::FileSystem& fs_;
     PersistentState state_;
-    std::vector<std::uint64_t> offsets_;  // offsets_[i]: where entry i + 1 starts
+    // offsets_[i]: where entry snapshot.index + i + 1 starts in the log file.
+    std::vector<std::uint64_t> offsets_;
     std::uint64_t end_ = 0;               // log file size
     bool dirty_ = false;
     RecoveryReport recovery_;

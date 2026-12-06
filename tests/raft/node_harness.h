@@ -33,6 +33,7 @@ struct NodeHarness {
         c.append_noop_on_election = false;
         return c;
     }();
+    SnapshotHooks hooks;  // used from the next boot()
     std::vector<NodeId> peers;
     std::uint64_t seed;
     std::optional<RaftNode> node;
@@ -56,7 +57,7 @@ struct NodeHarness {
                 if (!m) quorum::test::fail(__FILE__, __LINE__, "node sent garbage: " + payload);
                 outbox.push_back({to, *m});
             },
-            sim::Rng(seed), [this](LogIndex i, const LogEntry& e) { applied.emplace_back(i, e); });
+            sim::Rng(seed), [this](LogIndex i, const LogEntry& e) { applied.emplace_back(i, e); }, hooks);
     }
 
     // Seeds storage as if from an earlier incarnation, then reboots.

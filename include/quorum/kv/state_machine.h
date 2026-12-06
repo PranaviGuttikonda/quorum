@@ -11,11 +11,16 @@
 //   Sessions are ordinary state-machine state, derived only from the log, so
 //   a restarted replica rebuilds exactly the same table by replaying it.
 //   Sessions never expire (see the PR).
+//   Snapshots encode the map, the sessions and lastApplied, so dedup still
+//   works for requests retried across a snapshot. The execution record is a
+//   test aid (it lets checks see every write ever executed), so it travels in
+//   snapshots too; a production store would leave it out.
 
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "quorum/kv/command.h"
@@ -66,6 +71,14 @@ public:
     std::optional<Result> cached(ClientId client, Seq seq) const;
     // True if the client has already executed something newer than `seq`.
     bool is_stale(ClientId client, Seq seq) const;
+
+    // Given: §7: the state after last_applied(), for a Raft snapshot.
+    // Approach: one strict text record (quorum/codec/text.h).
+    std::string encode_snapshot() const;
+    // Replaces everything with a decoded snapshot taken at `index`. Throws
+    // std::invalid_argument if `data` is malformed or was taken at another
+    // index. Stats are per incarnation and are kept.
+    void restore(LogIndex index, std::string_view data);
 
     const std::map<std::string, std::string>& data() const { return data_; }
     const std::map<ClientId, Session>& sessions() const { return sessions_; }

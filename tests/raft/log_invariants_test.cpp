@@ -22,13 +22,18 @@ struct FakeNode {
     std::uint64_t boot = 1;
     Role role = Role::Follower;
     Term term = 1;
-    std::vector<LogEntry> log;
+    std::vector<LogEntry> log;  // after the snapshot
     LogIndex commit = 0;
     std::uint64_t truncations = 0;
-    std::vector<LogEntry> applied;
+    std::vector<LogEntry> applied;  // after applied_base
+    LogIndex snapshot_index = 0;
+    Term snapshot_term = 0;
+    std::uint64_t installs = 0;
+    LogIndex applied_base = 0;
 
     NodeView view() const {
-        return NodeView{id, boot, role, term, &log, commit, truncations, &applied};
+        return NodeView{id,  boot,           role,         term,   snapshot_index, snapshot_term, &log,
+                        commit, truncations, installs, applied_base, &applied};
     }
 };
 

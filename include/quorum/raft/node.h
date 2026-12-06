@@ -34,6 +34,9 @@ struct RaftConfig {
     // earlier terms commit as soon as the no-op does. Tests that exercise the
     // raw §5.4.2 commit rule (Figure 8) turn it off.
     bool append_noop_on_election = true;
+    // §7: once this many applied entries sit above the last snapshot, the
+    // node snapshots its state machine and drops them. 0 turns snapshots off.
+    LogIndex snapshot_threshold = 0;
 };
 
 // Throws std::invalid_argument unless 1 <= heartbeat < min <= max and
@@ -51,6 +54,15 @@ struct NotLeader {
 };
 using ProposeResult = std::variant<Proposed, NotLeader>;
 
+// Given: snapshots hold state-machine state, which RaftNode doesn't own.
+// Approach: `take` encodes the state machine as of the last applied entry.
+//           `restore` replaces it with a snapshot received from the leader.
+//           Without hooks a snapshot carries empty data.
+struct SnapshotHooks {
+    std::function<std::string()> take;
+    std::function<void(const Snapshot&)> restore;
+};
+
 class RaftNode {
 public:
     using SendFn = std::function<void(NodeId to, std::string payload)>;
@@ -58,16 +70,19 @@ public:
 
     // Given: a node id, the ids of every other cluster member, and storage
     //        that may hold state from an earlier incarnation.
-    // Approach: load currentTerm, votedFor and the log from storage, start as
-    //           a follower, and arm a fresh randomized election timer.
-    //           commitIndex and lastApplied start at 0 (volatile, Figure 2).
-    //           Committed entries are re-applied once the node learns the
+    // Approach: load currentTerm, votedFor, the snapshot and the log from
+    //           storage, start as a follower, and arm a fresh randomized
+    //           election timer. commitIndex and lastApplied start at the
+    //           snapshot's index (0 without one). The host restores its state
+    //           machine from snapshot() before the first tick. Later
+    //           committed entries are re-applied once the node learns the
     //           commit index again.
     // Throws if `peers` contains `id` or a duplicate.
     RaftNode(NodeId id, std::vector<NodeId> peers, RaftConfig config, Storage& storage,
-             SendFn send, sim::Rng rng, ApplyFn apply = {});
+             SendFn send, sim::Rng rng, ApplyFn apply = {}, SnapshotHooks hooks = {});
 
-    // Advances this node's timers by one tick.
+    // Advances this node's timers by one tick, and takes or installs a
+    // snapshot when one is due.
     void tick();
 
     // Handles one payload from `from`. Malformed payloads are ignored, and so
@@ -93,17 +108,26 @@ public:
     Tick election_elapsed() const { return election_elapsed_; }
     std::size_t cluster_size() const { return peers_.size() + 1; }
 
+    // The entries after the snapshot: log()[i] has index snapshot_index() + i + 1.
     const std::vector<LogEntry>& log() const { return log_; }
-    LogIndex last_log_index() const { return log_.size(); }
+    const Snapshot& snapshot() const { return snapshot_; }
+    LogIndex snapshot_index() const { return snapshot_.index; }
+    LogIndex last_log_index() const { return snapshot_.index + log_.size(); }
     Term last_log_term() const { return term_at(last_log_index()); }
-    // Term of the entry at `index`; 0 for index 0. Index must be <= last.
-    Term term_at(LogIndex index) const { return index == 0 ? 0 : log_[index - 1].term; }
+    // Term of the entry at `index`: the snapshot's term at its own index, 0
+    // for index 0. Throws for an index inside the snapshot or beyond the log.
+    Term term_at(LogIndex index) const;
+    // The entry at `index`, which must be after the snapshot and in the log.
+    const LogEntry& entry(LogIndex index) const;
     LogIndex commit_index() const { return commit_index_; }
     LogIndex last_applied() const { return last_applied_; }
     // Number of conflict truncations since this node object was created.
     std::uint64_t truncations() const { return truncations_; }
     // Entries removed by those truncations.
     std::uint64_t truncated_entries() const { return truncated_entries_; }
+    // Snapshots this node object has taken itself, and received from a leader.
+    std::uint64_t snapshots_taken() const { return snapshots_taken_; }
+    std::uint64_t snapshots_installed() const { return snapshots_installed_; }
 
     // Leader-only replication state (meaningless in other roles).
     LogIndex next_index(NodeId peer) const { return next_index_.at(peer); }
@@ -114,6 +138,11 @@ private:
     void handle(NodeId from, const RequestVoteReply& m);
     void handle(NodeId from, const AppendEntries& m);
     void handle(NodeId from, const AppendEntriesReply& m);
+    void handle(NodeId from, const InstallSnapshot& m);
+    void handle(NodeId from, const InstallSnapshotReply& m);
+    void follow(NodeId leader);
+    void snapshot_tick();
+    void compact_to(Snapshot s);
 
     void start_election();
     void become_leader();
@@ -134,12 +163,14 @@ private:
     Storage& storage_;
     const SendFn send_;
     const ApplyFn apply_;
+    const SnapshotHooks hooks_;
     sim::Rng rng_;
 
     // Persistent: mirrored in storage_ before any message that depends on it.
     Term current_term_ = 0;
     std::optional<NodeId> voted_for_;
-    std::vector<LogEntry> log_;
+    Snapshot snapshot_;
+    std::vector<LogEntry> log_;  // after snapshot_
 
     // Volatile, all roles.
     Role role_ = Role::Follower;
@@ -152,6 +183,12 @@ private:
     Tick heartbeat_elapsed_ = 0;
     std::uint64_t truncations_ = 0;
     std::uint64_t truncated_entries_ = 0;
+    std::uint64_t snapshots_taken_ = 0;
+    std::uint64_t snapshots_installed_ = 0;
+    // Taken at one tick and compacted to at the next, like a snapshot written
+    // in the background. Every entry it covers was therefore applied before
+    // the previous tick ended.
+    std::optional<Snapshot> pending_snapshot_;
 
     // Volatile, leader only: reinitialized by become_leader().
     std::map<NodeId, LogIndex> next_index_;

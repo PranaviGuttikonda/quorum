@@ -47,10 +47,14 @@ struct NodeView {
     std::uint64_t boot = 0;  // changes on every restart
     Role role = Role::Follower;
     Term term = 0;
-    const std::vector<LogEntry>* log = nullptr;
+    LogIndex snapshot_index = 0;
+    Term snapshot_term = 0;
+    const std::vector<LogEntry>* log = nullptr;  // [i] has index snapshot_index + i + 1
     LogIndex commit_index = 0;
-    std::uint64_t truncations = 0;                  // per boot
-    const std::vector<LogEntry>* applied = nullptr;  // per boot; [i] has index i + 1
+    std::uint64_t truncations = 0;  // per boot
+    std::uint64_t installs = 0;     // snapshots received from a leader, per boot
+    LogIndex applied_base = 0;
+    const std::vector<LogEntry>* applied = nullptr;  // [i] has index applied_base + i + 1
 };
 
 std::vector<NodeView> views(const RaftCluster& cluster);
@@ -75,6 +79,12 @@ std::vector<NodeView> views(const RaftCluster& cluster);
 //     must agree with it.
 //   - Each committed index remembers the lowest term in which it was seen
 //     committed. A leader of that term or later must hold the same prefix.
+//   - Snapshots: a node whose log starts after a snapshot (after a restart,
+//     or after installing one) continues its chain from the committed
+//     prefix at the snapshot index. A node only snapshots entries it applied
+//     before the previous tick ended, so that prefix is always known here.
+//     If the snapshot's (index, term) was seen in some log, its hash there
+//     must match too.
 class LogSafetyChecker {
 public:
     void check(const RaftCluster& cluster);
@@ -92,8 +102,9 @@ private:
     struct NodeCache {
         std::uint64_t boot = 0;
         std::uint64_t truncations = 0;
+        std::uint64_t installs = 0;
         std::vector<std::uint64_t> prefix;  // prefix[i] = hash of entries 1..i+1
-        std::size_t applied_seen = 0;
+        LogIndex applied_seen = 0;          // highest index compared so far
     };
     struct Committed {
         std::uint64_t prefix = 0;

@@ -17,7 +17,9 @@
 //   Faults include clients being pulled into partitions, so a client can be
 //   stuck with a minority leader. Each schedule also runs on FileStorage over
 //   SimDisk, where every crash is a power loss and some land partway through
-//   a disk call.
+//   a disk call. Two more runs turn snapshots on with a small threshold, so
+//   logs are compacted constantly and lagging or restarted nodes catch up
+//   through InstallSnapshot.
 
 #include <algorithm>
 #include <cstdint>
@@ -64,6 +66,8 @@ struct FuzzResult {
     std::uint64_t deduplicated = 0;  // retries absorbed by the session table
     std::uint64_t crashes = 0;
     std::uint64_t partitions = 0;
+    std::uint64_t snapshots_taken = 0;      // over every incarnation
+    std::uint64_t snapshots_installed = 0;  // from a leader, likewise
     Tick settle_ticks = 0;
     quorum::testing::DiskTotals disk;
 };
@@ -136,19 +140,25 @@ std::string check_final_state(const KvCluster& k) {
             return "an execution with no matching client operation";
     }
 
-    // Deterministic rebuild from the log alone.
+    // Deterministic rebuild from the leader's snapshot and log alone.
     KvStateMachine replay;
-    const auto& log = k.raft().node(lid)->log();
-    for (std::size_t i = 0; i < log.size(); ++i) replay.apply(i + 1, log[i]);
+    const RaftNode& leader = *k.raft().node(lid);
+    if (leader.snapshot_index() > 0) replay.restore(leader.snapshot_index(), leader.snapshot().data);
+    for (LogIndex i = leader.snapshot_index() + 1; i <= leader.last_log_index(); ++i)
+        replay.apply(i, leader.entry(i));
     if (replay.data() != ref.data() || replay.sessions() != ref.sessions() ||
         replay.executions() != ref.executions())
-        return "replaying the log rebuilt a different state";
+        return "replaying the snapshot and log rebuilt a different state";
     return {};
 }
 
-FuzzResult run_seed(std::uint64_t seed, const FaultProfile& p, bool on_disk = false) {
+constexpr LogIndex kSnapshotThreshold = 20;
+
+FuzzResult run_seed(std::uint64_t seed, const FaultProfile& p, bool on_disk = false,
+                    LogIndex snapshot_threshold = 0) {
     auto disks = on_disk ? std::make_shared<quorum::testing::SimDisks>(seed) : nullptr;
     KvClusterConfig cfg;
+    cfg.raft.snapshot_threshold = snapshot_threshold;
     cfg.storage = disks;
     cfg.servers = p.nodes;
     cfg.clients = 3;
@@ -156,16 +166,31 @@ FuzzResult run_seed(std::uint64_t seed, const FaultProfile& p, bool on_disk = fa
     KvCluster k(seed, cfg);
     ElectionSafetyChecker election;
     LogSafetyChecker logs;
+    // Snapshot counters are per node object, so count increases per boot.
+    struct Seen {
+        std::uint64_t boot = 0, taken = 0, installed = 0;
+    };
+    std::map<NodeId, Seen> seen;
+    FuzzResult r;
     k.raft().add_observer([&](const quorum::raft::RaftCluster& c) {
         election.check(c);
         logs.check(c);
+        for (NodeId id : c.ids()) {
+            const RaftNode* n = c.node(id);
+            if (!n) continue;
+            Seen& s = seen[id];
+            if (s.boot != c.boot_count(id)) s = Seen{c.boot_count(id), 0, 0};
+            r.snapshots_taken += n->snapshots_taken() - s.taken;
+            r.snapshots_installed += n->snapshots_installed() - s.installed;
+            s.taken = n->snapshots_taken();
+            s.installed = n->snapshots_installed();
+        }
     });
     auto failed = [&] { return !election.ok() || !logs.ok(); };
 
     FaultInjector faults(p, seed);
     if (disks) faults.use_disks(*disks);
     Rng work(seed ^ 0x3c3c3c3c5a5a5a5aULL);
-    FuzzResult r;
     try {
         for (Tick t = 0; t < kFaultTicks && !failed(); ++t) {
             faults.step(k.raft(), t);
@@ -207,10 +232,11 @@ FuzzResult run_seed(std::uint64_t seed, const FaultProfile& p, bool on_disk = fa
     return r;
 }
 
-FuzzResult run_all(const FaultProfile& p, const char* name, bool on_disk = false) {
+FuzzResult run_all(const FaultProfile& p, const char* name, bool on_disk = false,
+                   LogIndex snapshot_threshold = 0) {
     FuzzResult total;
     for (std::uint64_t seed = 1; seed <= seeds(); ++seed) {
-        const FuzzResult r = run_seed(seed, p, on_disk);
+        const FuzzResult r = run_seed(seed, p, on_disk, snapshot_threshold);
         if (!r.failure.empty())
             quorum::test::fail(__FILE__, __LINE__,
                                std::string(name) + " seed " + std::to_string(seed) + ": " + r.failure);
@@ -219,6 +245,8 @@ FuzzResult run_all(const FaultProfile& p, const char* name, bool on_disk = false
         total.redirects += r.redirects;
         total.deduplicated += r.deduplicated;
         total.crashes += r.crashes;
+        total.snapshots_taken += r.snapshots_taken;
+        total.snapshots_installed += r.snapshots_installed;
         total.partitions += r.partitions;
         total.settle_ticks = std::max(total.settle_ticks, r.settle_ticks);
         total.checked_ops += r.checked_ops;
@@ -233,6 +261,9 @@ FuzzResult run_all(const FaultProfile& p, const char* name, bool on_disk = false
                 static_cast<unsigned long long>(total.checked_ops), static_cast<unsigned long long>(total.unknown),
                 static_cast<unsigned long long>(total.max_states),
                 static_cast<unsigned long long>(total.clients_partitioned));
+    if (snapshot_threshold > 0)
+        std::printf("kv fuzz %s: %llu snapshots taken, %llu installed from a leader\n",
+                    name, (unsigned long long)total.snapshots_taken, (unsigned long long)total.snapshots_installed);
     if (on_disk) {
         const auto& d = total.disk;
         std::printf("kv fuzz %s: %llu power losses (%llu mid-call), %llu unsynced writes lost, "
@@ -308,4 +339,29 @@ TEST(kv_fuzz_nemesis_on_disk_across_seeds) {
     CHECK(t.disk.mid_call_crashes > 5 * seeds());
     CHECK(t.disk.unsynced_ops_lost > seeds());
     CHECK(t.disk.torn_tails > seeds() / 4);
+}
+
+// Given: the same schedules with snapshots every 20 applied entries.
+// Approach: every check above still holds, now across compaction, restarts
+//           from a snapshot and InstallSnapshot. Floors show both kinds of
+//           snapshot really happened.
+TEST(kv_fuzz_general_with_snapshots_across_seeds) {
+    const FuzzResult t =
+        run_all(with_client_partitions(FaultProfile::general()), "general with snapshots", false, kSnapshotThreshold);
+    CHECK(t.completed > 75 * seeds());
+    CHECK_EQ(t.unknown, std::uint64_t{0});
+    // Observed per seed: ~29 snapshots taken and ~6 installed. Floors about half.
+    CHECK(t.snapshots_taken > 15 * seeds());
+    CHECK(t.snapshots_installed > 3 * seeds());
+}
+
+TEST(kv_fuzz_nemesis_with_snapshots_on_disk_across_seeds) {
+    const FuzzResult t = run_all(with_client_partitions(FaultProfile::nemesis()), "nemesis with snapshots on disk",
+                                 true, kSnapshotThreshold);
+    CHECK(t.completed > 40 * seeds());
+    CHECK_EQ(t.unknown, std::uint64_t{0});
+    CHECK(t.disk.mid_call_crashes > 5 * seeds());
+    // Observed per seed: ~7 taken and ~1.5 installed.
+    CHECK(t.snapshots_taken > 3 * seeds());
+    CHECK(t.snapshots_installed > seeds() / 2);
 }

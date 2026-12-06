@@ -39,6 +39,11 @@ void KvService::on_client_message(NodeId from, std::string_view payload) {
     reply(from, Reply{cmd->client, cmd->seq, Redirect{std::get<raft::NotLeader>(r).leader_hint}});
 }
 
+void KvService::restore(const raft::Snapshot& s) {
+    sm_.restore(s.index, s.data);
+    pending_.erase(pending_.begin(), pending_.upper_bound(s.index));
+}
+
 void KvService::on_apply(LogIndex index, const raft::LogEntry& entry) {
     const auto applied = sm_.apply(index, entry);
     const auto it = pending_.find(index);
